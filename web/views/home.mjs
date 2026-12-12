@@ -496,7 +496,7 @@ export function mount({ root, signal, player, navigate, onLangChange, toast, loa
     link.hidden = !/^\d+\.\d+\.\d+/.test(version);
     if (link.hidden) return;
     link.textContent = `v${version}`;
-    link.href = 'https://github.com/kid141252010/Fantastic/blob/main/CHANGELOG.md';
+    link.href = 'https://github.com/Fantastic-Music/Fantastic/blob/main/CHANGELOG.md';
     link.title = t('footer.release', { v: version });
   }
 
