@@ -56,9 +56,9 @@ const shots = process.env.SEARCH_UI_SHOTS;
     // Footer: version from host.js linking to its release, Telegram group and GitHub
     const version = frame.locator('#footer-version');
     assert.match(await version.textContent(), /^v\d+\.\d+\.\d+/);
-    assert.equal(await version.getAttribute('href'), 'https://github.com/kid141252010/Fantastic/blob/main/CHANGELOG.md');
+    assert.equal(await version.getAttribute('href'), 'https://github.com/Fantastic-Music/Fantastic/blob/main/CHANGELOG.md');
     assert.ok(await frame.locator('.home-footer a[href="https://t.me/apple_music_alac"]').isVisible(), 'Telegram link');
-    assert.ok(await frame.locator('.home-footer a[href="https://github.com/kid141252010/Fantastic"]').isVisible(), 'GitHub link');
+    assert.ok(await frame.locator('.home-footer a[href="https://github.com/Fantastic-Music/Fantastic"]').isVisible(), 'GitHub link');
     if (shots) await frame.locator('.home-footer').screenshot({ path: path.join(shots, 'home-footer.png') });
 
     // Opening a curator brick lands on the curator page; Back returns to the grid
