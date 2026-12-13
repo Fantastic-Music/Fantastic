@@ -41,6 +41,46 @@ pub struct Cli {
     #[arg(long, default_value_t = 24)]
     pub wrapper_concurrency: usize,
 
+    /// Disable fallback quota checks, persistence and the fallback lyrics send cap
+    #[arg(long)]
+    pub quota_disable: bool,
+
+    /// Persistent UTC-day fallback wrapper counters; mount outside ephemeral deployment storage
+    #[arg(long, default_value = "wrapper-quota.json")]
+    pub quota_state_file: std::path::PathBuf,
+
+    /// Fraction of each nominal quota available to the guard (0 < safety <= 1)
+    #[arg(long, default_value_t = 0.9)]
+    pub quota_safety: f64,
+
+    /// Daily total fallback wrapper request cap; 0 disables it
+    #[arg(long, default_value_t = 15000)]
+    pub quota_total: u64,
+
+    /// Daily fallback /key request cap; 0 disables this endpoint budget
+    #[arg(long, default_value_t = 4500)]
+    pub quota_key: u64,
+
+    /// Daily fallback /license request cap; 0 disables this endpoint budget
+    #[arg(long, default_value_t = 900)]
+    pub quota_license: u64,
+
+    /// Daily fallback /lyrics request cap; 0 disables this endpoint budget
+    #[arg(long, default_value_t = 2400)]
+    pub quota_lyrics: u64,
+
+    /// Daily fallback /m3u8 request cap; 0 disables this endpoint budget
+    #[arg(long, default_value_t = 12000)]
+    pub quota_m3u8: u64,
+
+    /// Daily fallback /status request cap; 0 disables this endpoint budget
+    #[arg(long, default_value_t = 9000)]
+    pub quota_status: u64,
+
+    /// Fallback /lyrics sends per rolling minute across all clients; excess waits up to 2 s, then 429; 0 disables it
+    #[arg(long, default_value_t = 10)]
+    pub lyrics_rate: u32,
+
     /// Authorization header for wrapper-lite requests. A bare token is sent as
     /// "Bearer <token>"; a value with a scheme ("Bearer ...", "Basic ...") is sent as is.
     /// Not sent by default
@@ -164,6 +204,15 @@ impl Cli {
     }
 
     pub fn config(&self) -> Result<Config, String> {
+        if !self.quota_safety.is_finite() || self.quota_safety <= 0.0 || self.quota_safety > 1.0 {
+            return Err(
+                "Invalid --quota-safety: expected a finite value greater than 0 and at most 1"
+                    .into(),
+            );
+        }
+        if self.quota_state_file.as_os_str().is_empty() {
+            return Err("Invalid --quota-state-file: path must not be empty".into());
+        }
         crate::qq::outbound_proxy(self.qq_proxy.as_deref())?;
         let wrapper_auth = match &self.wrapper_auth {
             Some(raw) => crate::wrapper::normalize_authorization(raw)?,
@@ -187,6 +236,18 @@ impl Cli {
             amp_cache_mb: self.amp_cache_mb,
             wrapper_rate: self.wrapper_rate,
             wrapper_concurrency: self.wrapper_concurrency,
+            quota: crate::quota::QuotaConfig {
+                enabled: !self.quota_disable && !self.local_wrapper_only && !self.amp_only,
+                state_file: self.quota_state_file.clone(),
+                safety: self.quota_safety,
+                total: self.quota_total,
+                key: self.quota_key,
+                license: self.quota_license,
+                lyrics: self.quota_lyrics,
+                m3u8: self.quota_m3u8,
+                status: self.quota_status,
+                lyrics_rate: self.lyrics_rate,
+            },
             wrapper_auth,
             wrapper_fallback,
             wrapper_relay: !self.local_wrapper_only && !self.amp_only,
@@ -214,11 +275,99 @@ mod tests {
     use clap::{CommandFactory, FromArgMatches};
 
     #[test]
+    fn quota_defaults_match_sponsor_limits() {
+        let config = Cli::try_parse_from(["fantastic"])
+            .unwrap()
+            .config()
+            .unwrap();
+        let quota = config.quota;
+        assert!(quota.enabled);
+        assert_eq!(
+            quota.state_file,
+            std::path::PathBuf::from("wrapper-quota.json")
+        );
+        assert_eq!(quota.safety, 0.9);
+        assert_eq!((quota.total, quota.key, quota.license), (15000, 4500, 900));
+        assert_eq!(
+            (quota.lyrics, quota.m3u8, quota.status, quota.lyrics_rate),
+            (2400, 12000, 9000, 10)
+        );
+    }
+
+    #[test]
+    fn quota_flags_support_overrides_and_explicit_disable() {
+        let config = Cli::try_parse_from([
+            "fantastic",
+            "--quota-state-file",
+            "state/quota.json",
+            "--quota-safety",
+            "0.75",
+            "--quota-total",
+            "1000",
+            "--quota-key",
+            "300",
+            "--quota-license",
+            "100",
+            "--quota-lyrics",
+            "0",
+            "--quota-m3u8",
+            "800",
+            "--quota-status",
+            "200",
+            "--lyrics-rate",
+            "3",
+            "--quota-disable",
+        ])
+        .unwrap()
+        .config()
+        .unwrap();
+        let q = config.quota;
+        assert!(!q.enabled);
+        assert_eq!(q.state_file, std::path::PathBuf::from("state/quota.json"));
+        assert_eq!(q.safety, 0.75);
+        assert_eq!((q.total, q.key, q.license), (1000, 300, 100));
+        assert_eq!(
+            (q.lyrics, q.m3u8, q.status, q.lyrics_rate),
+            (0, 800, 200, 3)
+        );
+        for flag in ["--local-wrapper-only", "--amp-only"] {
+            assert!(
+                !Cli::try_parse_from(["fantastic", flag])
+                    .unwrap()
+                    .config()
+                    .unwrap()
+                    .quota
+                    .enabled
+            );
+        }
+    }
+
+    #[test]
+    fn quota_safety_rejects_invalid_values() {
+        for value in ["0", "-0.1", "1.01", "NaN", "inf"] {
+            let cli =
+                Cli::try_parse_from(["fantastic", &format!("--quota-safety={value}")]).unwrap();
+            assert!(cli.config().err().unwrap().contains("--quota-safety"));
+        }
+        assert!(Cli::try_parse_from(["fantastic", "--quota-state-file="]).is_err());
+        let mut cli = Cli::try_parse_from(["fantastic"]).unwrap();
+        cli.quota_state_file = std::path::PathBuf::new();
+        assert!(cli.config().err().unwrap().contains("--quota-state-file"));
+    }
+
+    #[test]
     fn wrapper_fallback_config_has_independent_auth_and_limits() {
         let matches = Cli::command()
             .mut_arg("wrapper_fallback_auth", |arg| arg.env(None::<&str>))
-            .try_get_matches_from(["fantastic", "--wrapper-url", "http://127.0.0.1:12340/",
-                "--wrapper-auth", "private-token", "--wrapper-fallback-url", " https://public.test/base/ "])
+            .try_get_matches_from([
+                "fantastic",
+                "--wrapper-url",
+                "http://127.0.0.1:12340/",
+                "--wrapper-auth",
+                "private-token",
+                "--wrapper-fallback-url",
+                " https://public.test/base/ ",
+            ])
             .unwrap();
         let mut cli = Cli::from_arg_matches(&matches).unwrap();
         let config = cli.config().unwrap();
