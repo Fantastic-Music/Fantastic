@@ -24,6 +24,8 @@ pub struct Config {
     pub wrapper_rate: u32,
     /// 同时进行的 wrapper-lite 请求上限，0 表示不限
     pub wrapper_concurrency: usize,
+    /// Persistent daily wrapper budgets and the global lyrics send limit.
+    pub quota: crate::quota::QuotaConfig,
     /// wrapper-lite 请求的 `Authorization` 头（已规范化），None 表示不发送
     pub wrapper_auth: Option<String>,
     /// 优先 wrapper 失败时使用的独立端点；不配置则不兜底
@@ -80,6 +82,7 @@ impl AppState {
             amp_cache_mb: 32,
             wrapper_rate: 24,
             wrapper_concurrency: 24,
+            quota: crate::quota::QuotaConfig::disabled(),
             wrapper_auth: None,
             wrapper_fallback: None,
             wrapper_relay: true,

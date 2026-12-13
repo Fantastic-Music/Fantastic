@@ -18,6 +18,7 @@ fn config(wrapper_url: String, ip_header: Option<&str>) -> Config {
         amp_cache_mb: 0,
         wrapper_rate: 0,
         wrapper_concurrency: 0,
+        quota: fantastic::quota::QuotaConfig::disabled(),
         wrapper_auth: None,
         wrapper_fallback: None,
         wrapper_relay: true,

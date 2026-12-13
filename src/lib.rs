@@ -3,6 +3,7 @@ pub mod assets;
 pub mod cli;
 pub mod handlers;
 pub mod limit;
+pub mod quota;
 pub mod log;
 pub mod links;
 pub mod security;

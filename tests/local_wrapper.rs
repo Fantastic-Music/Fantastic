@@ -34,6 +34,7 @@ fn config(wrapper_url: String, relay: bool) -> Config {
         amp_cache_mb: 0,
         wrapper_rate: 5,
         wrapper_concurrency: 3,
+        quota: fantastic::quota::QuotaConfig::disabled(),
         wrapper_auth: Some("Bearer operator-secret".into()),
         wrapper_fallback: Some(fallback),
         wrapper_relay: relay,

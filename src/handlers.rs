@@ -13,7 +13,7 @@ use crate::links::{
     parse_playlist_link, parse_post_link, parse_song_link, parse_station_link,
 };
 use crate::state::AppState;
-use crate::wrapper::Lyrics;
+use crate::wrapper::{FetchError, Lyrics};
 
 /// 站内页面（首页、新发现与歌曲 / MV / 专辑 / 歌单 / 艺人页、编辑页）。与 music.apple.com 相同，整站是单页应用：
 /// 所有页面地址都返回同一个外壳（[`assets::APP_HTML`]，资源引用已换成内容哈希地址）。目录数据由前端经 `/amp` 代理获取。
@@ -278,7 +278,7 @@ pub async fn lyrics_handler(
             json_response(StatusCode::NOT_FOUND, json!({ "code": 1, "msg": "lyrics not found" })),
             "no lyrics",
         ),
-        Err(error) => gateway_error(&error),
+        Err(error) => wrapper_fetch_error(error),
     }
 }
 
@@ -308,7 +308,7 @@ pub async fn key_handler(
             .header(axum::http::header::CACHE_CONTROL, "private, max-age=3600")
             .body(Body::from(data))
             .unwrap_or_else(|error| internal_error(&format!("failed to build response: {error}"))),
-        Err(error) => gateway_error(&error),
+        Err(error) => wrapper_fetch_error(error),
     }
 }
 
@@ -316,15 +316,27 @@ pub async fn key_handler(
 /// 缓存后不论有多少客户端、刷得多快，主备 wrapper-lite 各每个周期最多收到一次 `/status`
 const STATUS_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// 最近一次 `/status` 的结果：取得时间、状态码、响应体与日志备注
+/// 缓存响应不保存 quota；每次返回时附加当前计数。
+type CachedStatus = (tokio::time::Instant, StatusCode, serde_json::Value, String);
+
 #[derive(Default)]
-pub struct StatusCache(tokio::sync::Mutex<Option<(tokio::time::Instant, StatusCode, serde_json::Value, String)>>);
+struct StatusCacheEntries {
+    recent: Option<CachedStatus>,
+    success: Option<CachedStatus>,
+}
+
+/// 最近一次响应与最近一次成功结果分别保留，错误不会覆盖可用于额度耗尽时的成功结果。
+#[derive(Default)]
+pub struct StatusCache(tokio::sync::Mutex<StatusCacheEntries>);
 
 pub async fn status_handler(State(state): State<Arc<AppState>>) -> Response<Body> {
     // 持锁请求上游：缓存过期时同时到达的请求等同一次结果
     let mut cached = state.status_cache.0.lock().await;
-    if let Some((_, status, body, note)) = cached.as_ref().filter(|(at, ..)| at.elapsed() < STATUS_TTL) {
-        return log::note(json_response(*status, body.clone()), format!("{note} · cached"));
+    if let Some(rejection) = state.wrapper.quota_rejection("/status") {
+        return status_quota_response(&state, &cached, rejection.into());
+    }
+    if let Some((_, status, body, note)) = cached.recent.as_ref().filter(|(at, ..)| at.elapsed() < STATUS_TTL) {
+        return status_response(&state, *status, body.clone(), None, format!("{note} · cached"));
     }
 
     let mut body = json!({
@@ -344,11 +356,62 @@ pub async fn status_handler(State(state): State<Arc<AppState>>) -> Response<Body
             body["msg"] = value.get("msg").and_then(serde_json::Value::as_str).unwrap_or("SUCCESS").into();
             body["regions"] = value.pointer("/data/regions").cloned().unwrap_or_else(|| json!([]));
         }
-        Err(error) => note = format!("wrapper-lite request failed: {error}"),
+        Err(error) => {
+            // 其他请求可能在预检查后耗尽额度；也可能本次实际发送正好用完最后一份额度。
+            if let Some(rejection) = state.wrapper.quota_rejection("/status") {
+                return status_quota_response(&state, &cached, rejection.into());
+            }
+            if error.local_quota {
+                return status_quota_response(&state, &cached, error);
+            }
+            note = format!("wrapper-lite request failed: {error}");
+            if error.rate_limited {
+                body["msg"] = json!(error.message);
+                // 不缓存 429，避免缓存命中丢失 Retry-After 或延长拒绝时间。
+                return status_response(&state, StatusCode::TOO_MANY_REQUESTS, body, error.retry_after, note);
+            }
+        }
     }
 
-    *cached = Some((tokio::time::Instant::now(), status, body.clone(), note.clone()));
-    log::note(json_response(status, body), note)
+    let entry = (tokio::time::Instant::now(), status, body.clone(), note.clone());
+    if status.is_success() {
+        cached.success = Some(entry.clone());
+    }
+    cached.recent = Some(entry);
+    status_response(&state, status, body, None, note)
+}
+
+fn status_quota_response(state: &AppState, cached: &StatusCacheEntries, error: FetchError) -> Response<Body> {
+    if let Some((_, status, body, note)) = cached.success.as_ref() {
+        return status_response(state, *status, body.clone(), None, format!("{note} · cached (quota)"));
+    }
+    let note = format!("wrapper-lite request failed: {error}");
+    let body = json!({
+        "code": 1,
+        "msg": error.message,
+        "regions": [],
+        "wrapperUrl": state.config.wrapper_url,
+    });
+    status_response(state, StatusCode::TOO_MANY_REQUESTS, body, error.retry_after, note)
+}
+
+fn status_response(
+    state: &AppState,
+    status: StatusCode,
+    mut body: serde_json::Value,
+    retry_after: Option<axum::http::HeaderValue>,
+    note: String,
+) -> Response<Body> {
+    if let Some(quota) = state.wrapper.quota_snapshot() {
+        if let Some(object) = body.as_object_mut() {
+            object.insert("quota".to_owned(), quota);
+        }
+    }
+    let mut response = with_retry_after(json_response(status, body), retry_after);
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        response.headers_mut().insert(axum::http::header::CACHE_CONTROL, "no-store".parse().unwrap());
+    }
+    log::note(response, note)
 }
 
 /// 歌曲 master m3u8 的地址（wrapper-lite `/m3u8`）。master 由浏览器从 Apple CDN 获取并解析（wrapper.js）
@@ -369,7 +432,16 @@ pub async fn master_handler(
 
     // 限流原样转给浏览器（429 + Retry-After），浏览器据此暂停批量下载；否则会被下面当作无效响应变成 500，看不出是限流
     if reply.status == StatusCode::TOO_MANY_REQUESTS {
-        let response = json_response(StatusCode::TOO_MANY_REQUESTS, json!({ "code": 1, "msg": "wrapper-lite rate limited (HTTP 429)" }));
+        let response = if reply.local_quota {
+            Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header(CONTENT_TYPE, "application/json; charset=utf-8")
+                .header(axum::http::header::CACHE_CONTROL, "no-store")
+                .body(Body::from(reply.body))
+                .unwrap()
+        } else {
+            json_response(StatusCode::TOO_MANY_REQUESTS, json!({ "code": 1, "msg": "wrapper-lite rate limited (HTTP 429)" }))
+        };
         return log::note(with_retry_after(response, reply.retry_after), "wrapper-lite HTTP 429");
     }
 
@@ -410,6 +482,18 @@ fn internal_error(message: &str) -> Response<Body> {
 
 fn gateway_error(message: &str) -> Response<Body> {
     log::note(json_response(StatusCode::BAD_GATEWAY, json!({ "code": 1, "msg": message })), message)
+}
+
+fn wrapper_fetch_error(error: FetchError) -> Response<Body> {
+    if !error.rate_limited {
+        return gateway_error(&error.message);
+    }
+    let mut response = with_retry_after(
+        json_response(StatusCode::TOO_MANY_REQUESTS, json!({ "code": 1, "msg": error.message })),
+        error.retry_after,
+    );
+    response.headers_mut().insert(axum::http::header::CACHE_CONTROL, "no-store".parse().unwrap());
+    log::note(response, error.message)
 }
 
 /// 上游请求失败：响应只带概要，请求日志中附上具体原因

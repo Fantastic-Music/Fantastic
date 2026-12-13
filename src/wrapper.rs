@@ -13,10 +13,11 @@ use reqwest::header::{HeaderValue, AUTHORIZATION, RETRY_AFTER};
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
 use serde::Deserialize;
 use serde_json::value::RawValue;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex, MutexGuard, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::quota::{QuotaGuard, QuotaRejection};
 use crate::state::Config;
 
 const RATE_WINDOW: Duration = Duration::from_secs(1);
@@ -61,9 +62,21 @@ pub struct Reply {
     pub body: Bytes,
     /// 上游的 `Retry-After`（限流时给出），转发给浏览器让它按此退避
     pub retry_after: Option<HeaderValue>,
+    /// 本地配额拒绝不得通过备用服务重试。
+    pub local_quota: bool,
 }
 
 impl Reply {
+    fn quota_rejected(rejection: QuotaRejection) -> Self {
+        let error = FetchError::from(rejection);
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            body: Bytes::from(serde_json::json!({ "code": 1, "msg": error.message }).to_string()),
+            retry_after: error.retry_after,
+            local_quota: true,
+        }
+    }
+
     pub fn json<'a, T: Deserialize<'a>>(&'a self) -> serde_json::Result<T> {
         serde_json::from_slice(&self.body)
     }
@@ -77,27 +90,102 @@ impl Reply {
     }
 }
 
+/// 保留 HTTP 限流信息，避免获取 JSON 的辅助接口把 429 降为普通网关错误。
+#[derive(Clone, Debug)]
+pub struct FetchError {
+    pub message: String,
+    pub retry_after: Option<HeaderValue>,
+    pub rate_limited: bool,
+    pub local_quota: bool,
+}
+
+impl FetchError {
+    fn from_reply(reply: &Reply) -> Self {
+        let message = if reply.local_quota {
+            reply.json::<serde_json::Value>().ok().and_then(|value| {
+                value.get("msg").and_then(serde_json::Value::as_str).map(str::to_owned)
+            })
+        } else {
+            None
+        }.unwrap_or_else(|| {
+            format!("wrapper-lite returned HTTP {}: {}", reply.status, String::from_utf8_lossy(&reply.body))
+        });
+        Self {
+            message,
+            retry_after: reply.retry_after.clone(),
+            rate_limited: reply.status == StatusCode::TOO_MANY_REQUESTS || reply.local_quota,
+            local_quota: reply.local_quota,
+        }
+    }
+}
+
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for FetchError {}
+
+impl std::ops::Deref for FetchError {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.message
+    }
+}
+
+impl From<String> for FetchError {
+    fn from(message: String) -> Self {
+        Self { message, retry_after: None, rate_limited: false, local_quota: false }
+    }
+}
+
+impl From<&str> for FetchError {
+    fn from(message: &str) -> Self {
+        Self::from(message.to_owned())
+    }
+}
+
+impl From<QuotaRejection> for FetchError {
+    fn from(rejection: QuotaRejection) -> Self {
+        Self {
+            message: rejection.message,
+            retry_after: HeaderValue::from_str(&rejection.retry_after.to_string()).ok(),
+            rate_limited: true,
+            local_quota: true,
+        }
+    }
+}
+
 pub struct Wrapper {
     pub url: String,
     client: Client,
     authorization: Option<HeaderValue>,
     concurrency: Option<Arc<Semaphore>>,
     rate: Option<RateLimit>,
+    quota: Arc<QuotaGuard>,
     stats: QueueStats,
     /// 见 [`ABANDONED_HOLD`]；测试中改短
     abandoned_hold: Duration,
     fallback: Option<Arc<Wrapper>>,
     /// 兜底连接池的后台探活；随主实例销毁
     fallback_keepalive: Option<JoinHandle<()>>,
+    quota_rollover: Option<JoinHandle<()>>,
 }
 
 impl Wrapper {
     /// `config.wrapper_auth` 应已经过 [`normalize_authorization`]
     pub fn new(config: &Config) -> Self {
-        Self::new_inner(config, false)
+        let mut quota = config.quota.clone();
+        if quota.total == 0 && quota.key == 0 && quota.license == 0 && quota.lyrics == 0
+            && quota.m3u8 == 0 && quota.status == 0 && quota.lyrics_rate == 0 {
+            quota.enabled = false;
+        }
+        Self::new_inner(config, false, Arc::new(QuotaGuard::new(&quota)))
     }
 
-    fn new_inner(config: &Config, fallback_client: bool) -> Self {
+    fn new_inner(config: &Config, fallback_client: bool, quota: Arc<QuotaGuard>) -> Self {
         let fallback = if fallback_client {
             None
         } else {
@@ -108,7 +196,7 @@ impl Wrapper {
                 next.wrapper_rate = fallback.rate;
                 next.wrapper_concurrency = fallback.concurrency;
                 next.wrapper_fallback = None;
-                Arc::new(Self::new_inner(&next, true))
+                Arc::new(Self::new_inner(&next, true, quota.clone()))
             })
         };
         // 主客户端每个请求使用新连接、不保留空闲连接：wrapper-lite 常经 QEMU 用户态网络转发端口，
@@ -126,6 +214,10 @@ impl Wrapper {
         } else {
             client_builder.pool_max_idle_per_host(0)
         };
+        if quota.enabled() {
+            // 每次实际 HTTP 尝试都必须单独计费，不能隐藏自动重定向产生的请求。
+            client_builder = client_builder.redirect(reqwest::redirect::Policy::none());
+        }
         let client = client_builder
             .http1_only()
             .no_gzip()
@@ -143,11 +235,25 @@ impl Wrapper {
             authorization,
             concurrency: (config.wrapper_concurrency > 0).then(|| Arc::new(Semaphore::new(config.wrapper_concurrency))),
             rate: (config.wrapper_rate > 0).then(|| RateLimit::new(config.wrapper_rate as usize)),
+            quota,
             stats: QueueStats::default(),
             abandoned_hold: ABANDONED_HOLD,
             fallback,
             fallback_keepalive: None,
+            quota_rollover: None,
         };
+        if !fallback_client && config.wrapper_relay && wrapper.quota.enabled() {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let quota = wrapper.quota.clone();
+                wrapper.quota_rollover = Some(runtime.spawn(async move {
+                    loop {
+                        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                        tokio::time::sleep(Duration::from_secs(86_400 - now.as_secs() % 86_400)).await;
+                        quota.refresh_day();
+                    }
+                }));
+            }
+        }
         if !fallback_client && config.wrapper_relay {
             if let Some(fallback) = wrapper.fallback.as_ref().cloned() {
                 if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -167,6 +273,15 @@ impl Wrapper {
             }
         }
         wrapper
+    }
+
+    pub fn quota_snapshot(&self) -> Option<serde_json::Value> {
+        self.quota.enabled().then(|| self.quota.snapshot())
+    }
+
+    /// 只检查每日额度，不计数、不等待；用于在状态缓存过期后继续使用上次成功结果。
+    pub fn quota_rejection(&self, path: &str) -> Option<QuotaRejection> {
+        if self.quota.enabled() { self.quota.rejection(path) } else { None }
     }
 
     /// 当前排队情况；`delayed` 与 `longest_wait` 只统计上次调用以来的请求
@@ -206,16 +321,31 @@ impl Wrapper {
     }
 
     /// 主备各查一次状态并合并地区，保持主服在前；单边不可用时仍返回另一边的地区
-    pub async fn fetch_status(&self, timeout: Duration) -> Result<serde_json::Value, String> {
+    pub async fn fetch_status(&self, timeout: Duration) -> Result<serde_json::Value, FetchError> {
         let (primary, fallback) = tokio::join!(self.status_once(timeout, true), async {
             match &self.fallback {
                 Some(fallback) => Some(fallback.status_once(timeout, true).await),
                 None => None,
             }
         });
-        let mut payload = primary.as_ref().ok()
+        let mut payload = match primary.as_ref().ok()
             .or_else(|| fallback.as_ref().and_then(|reply| reply.as_ref().ok()))
-            .cloned().ok_or("wrapper-lite unavailable")?;
+            .cloned()
+        {
+            Some(payload) => payload,
+            None => {
+                let mut errors = primary.err().into_iter()
+                    .chain(fallback.into_iter().filter_map(Result::err));
+                let first = errors.next().unwrap_or_else(|| "wrapper-lite unavailable".into());
+                return Err(errors.fold(first, |current, error| {
+                    if error.local_quota || (!current.local_quota && error.rate_limited && !current.rate_limited) {
+                        error
+                    } else {
+                        current
+                    }
+                }));
+            }
+        };
         let mut regions = Vec::new();
         for value in primary.into_iter().chain(fallback.into_iter().flatten()) {
             if let Some(list) = value.pointer("/data/regions").and_then(serde_json::Value::as_array) {
@@ -231,23 +361,29 @@ impl Wrapper {
         Ok(payload)
     }
 
-    /// `use_limits` 为 false 时供后台探活使用，不占业务请求的限流或并发名额。
-    async fn status_once(&self, timeout: Duration, use_limits: bool) -> Result<serde_json::Value, String> {
+    /// `use_limits` 为 false 时供后台探活使用，不占业务请求的全局限流或并发名额，但仍检查并计入赞助额度。
+    async fn status_once(&self, timeout: Duration, use_limits: bool) -> Result<serde_json::Value, FetchError> {
         let request = self.get("/status").timeout(timeout);
         let reply = if use_limits {
             self.send_once(request).await
+        } else if self.quota.enabled() {
+            self.send_guarded(request, false).await
         } else {
             read_reply(request).await
         }
         .map_err(|e| e.to_string())?;
         if reply.failed() {
-            return Err("wrapper-lite unavailable".into());
+            return Err(if reply.status == StatusCode::TOO_MANY_REQUESTS || reply.local_quota {
+                FetchError::from_reply(&reply)
+            } else {
+                "wrapper-lite unavailable".into()
+            });
         }
-        reply.json().map_err(|e| e.to_string())
+        reply.json().map_err(|e| FetchError::from(e.to_string()))
     }
 
     /// 后台探活复用 `status_once` 的 `/status` 与实例鉴权路径。
-    async fn status_probe(&self) -> Result<serde_json::Value, String> {
+    async fn status_probe(&self) -> Result<serde_json::Value, FetchError> {
         self.status_once(Duration::from_secs(10), false).await
     }
 
@@ -270,7 +406,7 @@ impl Wrapper {
             Some((fallback, RequestBuilder::from_parts(fallback.client.clone(), target)))
         });
         let result = self.send_once(request).await;
-        if result.as_ref().map_or(true, Reply::failed) {
+        if result.as_ref().map_or(true, |reply| !reply.local_quota && reply.failed()) {
             if let Some((fallback, request)) = backup {
                 return fallback.send_once(request).await;
             }
@@ -279,6 +415,9 @@ impl Wrapper {
     }
 
     async fn send_once(&self, request: RequestBuilder) -> Result<Reply, reqwest::Error> {
+        if self.quota.enabled() {
+            return self.send_guarded(request, true).await;
+        }
         let queued = Instant::now();
         let waiting = Gauge::enter(&self.stats.waiting_concurrency);
         let permit = match &self.concurrency {
@@ -306,17 +445,102 @@ impl Wrapper {
         result
     }
 
+    /// 只有真正获准发送时才占用全局速率窗口；配额等待不占全局速率锁或并发名额。
+    async fn send_guarded(&self, request: RequestBuilder, use_limits: bool) -> Result<Reply, reqwest::Error> {
+        // 先构建：无效 URL、请求头或正文构建错误不能消耗额度。
+        let request = request.build()?;
+        let path = request.url().path();
+        let base = reqwest::Url::parse(&self.url).ok();
+        let path = match base.as_ref().and_then(|base| path.strip_prefix(base.path().trim_end_matches('/'))) {
+            Some("") => "/".to_owned(),
+            Some(relative) if relative.starts_with('/') => relative.to_owned(),
+            _ => path.to_owned(),
+        };
+        let base_rate = self.rate.as_ref().map_or(0, |rate| rate.per_second as u32);
+        let queued = Instant::now();
+        let mut wait = QueueWait::default();
+        loop {
+            if let Some(rejection) = self.quota.rejection(&path) {
+                if use_limits {
+                    self.stats.record_wait(wait);
+                }
+                return Ok(Reply::quota_rejected(rejection));
+            }
+            let attempt = Instant::now();
+            let waiting = use_limits.then(|| Gauge::enter(&self.stats.waiting_concurrency));
+            let permit = if use_limits {
+                match &self.concurrency {
+                    Some(semaphore) => Some(semaphore.clone().acquire_owned().await.expect("wrapper semaphore is never closed")),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            drop(waiting);
+            let acquired = Instant::now();
+            wait.concurrency += acquired.saturating_duration_since(attempt);
+            let waiting = use_limits.then(|| Gauge::enter(&self.stats.waiting_rate));
+            let mut sent = if use_limits {
+                match &self.rate {
+                    Some(rate) => Some(rate.ready().await),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            match self.quota.try_acquire(&path, base_rate, queued).await {
+                Ok(None) => {
+                    let sent_at = Instant::now();
+                    if let Some(window) = sent.as_mut() {
+                        window.push_back(sent_at);
+                    }
+                    drop(sent);
+                    drop(waiting);
+                    wait.rate += sent_at.saturating_duration_since(acquired);
+                    if use_limits {
+                        self.stats.record(sent_at, wait);
+                    }
+                    // 从持久化准入到开始 HTTP 请求之间没有异步等待。
+                    let slot = Slot { permit, held: self.stats.held.clone(), hold: self.abandoned_hold };
+                    let _in_flight = use_limits.then(|| Gauge::enter(&self.stats.in_flight));
+                    let result = read_built_reply(&self.client, request).await;
+                    if result.as_ref().map_or_else(reqwest::Error::is_connect, |_| true) {
+                        slot.release();
+                    }
+                    return result;
+                }
+                Ok(Some(delay)) => {
+                    drop(sent);
+                    drop(permit);
+                    tokio::time::sleep(delay).await;
+                    wait.rate += acquired.elapsed();
+                    drop(waiting);
+                }
+                Err(rejection) => {
+                    drop(sent);
+                    drop(permit);
+                    drop(waiting);
+                    wait.rate += acquired.elapsed();
+                    if use_limits {
+                        self.stats.record_wait(wait);
+                    }
+                    return Ok(Reply::quota_rejected(rejection));
+                }
+            }
+        }
+    }
+
     /// 从 `/key` 接口获取原始模板 JSON（响应中的 `data` 字段），供浏览器端解密使用
-    pub async fn fetch_key_json(&self, adam_id: &str, uri: &str) -> Result<String, String> {
+    pub async fn fetch_key_json(&self, adam_id: &str, uri: &str) -> Result<String, FetchError> {
         let request = self.get("/key").query(&[("adamId", adam_id), ("uri", uri)]).timeout(Duration::from_secs(15));
         let reply = self.send(request).await.map_err(|e| format!("Request to wrapper-lite failed: {e}"))?;
         if !reply.status.is_success() {
-            return Err(format!("wrapper-lite returned HTTP {}: {}", reply.status, String::from_utf8_lossy(&reply.body)));
+            return Err(FetchError::from_reply(&reply));
         }
 
         let v: KeyResponse = reply.json().map_err(|e| format!("Failed to parse wrapper-lite JSON: {e}"))?;
         if v.code != 0 {
-            return Err(format!("wrapper-lite returned error code {}: {}", v.code, v.msg.as_deref().unwrap_or("unknown error")));
+            return Err(format!("wrapper-lite returned error code {}: {}", v.code, v.msg.as_deref().unwrap_or("unknown error")).into());
         }
         let data = v.data.ok_or("wrapper-lite response missing 'data' field")?;
         Ok(data.get().to_string())
@@ -325,7 +549,7 @@ impl Wrapper {
     /// 从 `/lyrics` 接口获取歌曲的 TTML 歌词（响应中的 `data.lyrics`）。
     /// `language` 为歌曲所在地区的默认语言（如 `zh-Hans-CN`），`script` 为发音用的文字（如 `ko-Hang`，
     /// wrapper-lite 默认 `en-Latn`），有值时原样转发
-    pub async fn fetch_lyrics(&self, adam_id: &str, language: Option<&str>, script: Option<&str>) -> Result<Lyrics, String> {
+    pub async fn fetch_lyrics(&self, adam_id: &str, language: Option<&str>, script: Option<&str>) -> Result<Lyrics, FetchError> {
         let mut request = self.get("/lyrics").query(&[("adamId", adam_id)]);
         if let Some(language) = language {
             request = request.query(&[("language", language)]);
@@ -342,7 +566,7 @@ impl Wrapper {
             return Ok(Lyrics::NotFound);
         }
         if !reply.status.is_success() {
-            return Err(format!("wrapper-lite returned HTTP {}: {}", reply.status, String::from_utf8_lossy(&reply.body)));
+            return Err(FetchError::from_reply(&reply));
         }
 
         let v: LyricsResponse = reply.json().map_err(|e| format!("Failed to parse wrapper-lite JSON: {e}"))?;
@@ -351,7 +575,7 @@ impl Wrapper {
             return Ok(Lyrics::NotFound);
         }
         if v.code != 0 {
-            return Err(format!("wrapper-lite returned error code {}: {}", v.code, v.msg.as_deref().unwrap_or("unknown error")));
+            return Err(format!("wrapper-lite returned error code {}: {}", v.code, v.msg.as_deref().unwrap_or("unknown error")).into());
         }
         match v.data.and_then(|data| data.lyrics).filter(|ttml| !ttml.trim().is_empty()) {
             Some(ttml) => Ok(Lyrics::Found(ttml)),
@@ -362,6 +586,9 @@ impl Wrapper {
 
 impl Drop for Wrapper {
     fn drop(&mut self) {
+        if let Some(task) = self.quota_rollover.take() {
+            task.abort();
+        }
         if let Some(task) = self.fallback_keepalive.take() {
             task.abort();
         }
@@ -369,11 +596,18 @@ impl Drop for Wrapper {
 }
 
 async fn read_reply(request: RequestBuilder) -> Result<Reply, reqwest::Error> {
-    let response = request.send().await?;
+    reply_from_response(request.send().await?).await
+}
+
+async fn read_built_reply(client: &Client, request: reqwest::Request) -> Result<Reply, reqwest::Error> {
+    reply_from_response(client.execute(request).await?).await
+}
+
+async fn reply_from_response(response: reqwest::Response) -> Result<Reply, reqwest::Error> {
     let status = response.status();
     let retry_after = response.headers().get(RETRY_AFTER).cloned();
     let body = response.bytes().await?;
-    Ok(Reply { status, body, retry_after })
+    Ok(Reply { status, body, retry_after, local_quota: false })
 }
 
 /// 已发出请求占用的并发名额：[`Slot::release`] 立即归还；未调用就被丢弃（请求出错或被取消）时
@@ -429,6 +663,10 @@ impl QueueStats {
             }
             recent.push_back(sent_at);
         }
+        self.record_wait(wait);
+    }
+
+    fn record_wait(&self, wait: QueueWait) {
         if wait.total() >= QUEUED_MIN {
             self.delayed.fetch_add(1, Ordering::Relaxed);
             self.longest_wait_us.fetch_max(wait.total().as_micros() as u64, Ordering::Relaxed);
@@ -464,7 +702,7 @@ impl Drop for Gauge<'_> {
 pub struct QueueSnapshot {
     /// 等待并发名额的请求数
     pub waiting_concurrency: usize,
-    /// 已取得并发名额、等待速率配额的请求数
+    /// 等待全局或配额速率限制的请求数（配额等待不占并发名额）
     pub waiting_rate: usize,
     /// 已发出、尚未读完响应的请求数
     pub in_flight: usize,
@@ -493,6 +731,22 @@ pub(crate) struct RateLimit {
 impl RateLimit {
     pub(crate) fn new(per_second: usize) -> Self {
         Self { per_second, sent: Mutex::new(VecDeque::with_capacity(per_second)) }
+    }
+
+    /// 等到窗口有空位并保留锁；调用者获准发送后才记录时间。
+    pub(crate) async fn ready(&self) -> MutexGuard<'_, VecDeque<Instant>> {
+        let mut sent = self.sent.lock().await;
+        loop {
+            let now = Instant::now();
+            while sent.front().is_some_and(|t| now.duration_since(*t) >= RATE_WINDOW) {
+                sent.pop_front();
+            }
+            if sent.len() < self.per_second {
+                return sent;
+            }
+            let oldest = *sent.front().expect("window is full");
+            tokio::time::sleep_until(oldest + RATE_WINDOW).await;
+        }
     }
 
     /// 返回占用配额的时间（即请求发出的时间）
@@ -608,6 +862,7 @@ mod tests {
             wrapper_fallback: None,
             wrapper_relay: true,
             wrapper_hint: None,
+            quota: crate::quota::QuotaConfig::disabled(),
             client_rate: 0,
             client_concurrency: 0,
             amp_only: false,
