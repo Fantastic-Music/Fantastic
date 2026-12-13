@@ -118,7 +118,7 @@ Open `http://127.0.0.1:8888/` and paste an Apple Music link or search. You can a
 | --- | --- |
 | [User guide](docs/guide.md) | Requirements, QQ Music, player, lyrics, music videos, radio, library and downloads |
 | [Deployment](docs/deployment.md) | Serverless, local wrapper-lite and QQ source configuration |
-| [Wrapper quota guard](docs/wrapper-quota-guard.md) | Persistent UTC-day budgets and global lyrics burst protection |
+| [Wrapper quota guard](docs/wrapper-quota-guard.md) | Persistent UTC-day budgets and lyrics burst limits for the public fallback |
 | [Reference](docs/reference.md) | Command-line options and server endpoints |
 | [Architecture](docs/architecture.md) | How it works, feature-to-file map and project layout |
 | [Development](docs/development.md) | Building, testing and asset maintenance |

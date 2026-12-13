@@ -1,4 +1,4 @@
-//! Offline integration checks for persistent wrapper quotas and HTTP propagation.
+//! Offline integration checks for fallback wrapper quotas and HTTP propagation.
 use axum::{extract::OriginalUri, http::StatusCode, Json, Router};
 use fantastic::{
     quota::QuotaConfig,
@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::{
     path::PathBuf,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU16, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -46,24 +46,32 @@ impl Drop for StateFile {
 struct MockWrapper {
     url: String,
     paths: Arc<Mutex<Vec<String>>>,
+    status: Arc<AtomicU16>,
     task: JoinHandle<()>,
 }
 
 impl MockWrapper {
     async fn start(status: StatusCode) -> Self {
+        Self::with_region(status, "us").await
+    }
+
+    async fn with_region(status: StatusCode, region: &'static str) -> Self {
         let paths = Arc::new(Mutex::new(Vec::new()));
+        let status = Arc::new(AtomicU16::new(status.as_u16()));
         let received = paths.clone();
+        let response_status = status.clone();
         let app = Router::new().fallback(move |OriginalUri(uri): OriginalUri| {
             let received = received.clone();
+            let status = StatusCode::from_u16(response_status.load(Ordering::SeqCst)).unwrap();
             async move {
                 received.lock().unwrap().push(uri.path().to_owned());
                 let payload = if status.is_success() {
                     json!({
                         "code": 0,
                         "msg": "SUCCESS",
-                        "regions": ["us"],
+                        "regions": [region],
                         "data": {
-                            "regions": ["us"],
+                            "regions": [region],
                             "m3u8": "https://unreachable.invalid/master.m3u8",
                             "license": "bA==",
                             "key": "00000000000000000000000000000000",
@@ -81,7 +89,16 @@ impl MockWrapper {
         let task = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        Self { url, paths, task }
+        Self {
+            url,
+            paths,
+            status,
+            task,
+        }
+    }
+
+    fn set_status(&self, status: StatusCode) {
+        self.status.store(status.as_u16(), Ordering::SeqCst);
     }
 
     fn calls(&self) -> usize {
@@ -198,6 +215,12 @@ async fn relay_request(client: &reqwest::Client, app: &TestApp, route: &str) -> 
     request.send().await.unwrap()
 }
 
+async fn expire_status_cache() {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    tokio::time::resume();
+}
+
 const RELAY_ROUTES: [&str; 5] = [
     "/key",
     "/lyrics/1569279827",
@@ -207,11 +230,16 @@ const RELAY_ROUTES: [&str; 5] = [
 ];
 
 #[tokio::test]
-async fn every_physical_endpoint_counts_with_a_wrapper_url_prefix() {
-    let wrapper = MockWrapper::start(StatusCode::OK).await;
+async fn every_fallback_endpoint_counts_with_a_wrapper_url_prefix() {
+    let primary = MockWrapper::start(StatusCode::BAD_GATEWAY).await;
+    let secondary = MockWrapper::start(StatusCode::OK).await;
     let state_file = StateFile::new();
-    let mut settings = config(&wrapper, &state_file);
-    settings.wrapper_url = format!("{}/base/path", wrapper.url);
+    let mut settings = config(&primary, &state_file);
+    settings.wrapper_url = format!("{}/primary", primary.url);
+    settings.wrapper_fallback = Some(WrapperFallbackConfig {
+        url: format!("{}/base/path", secondary.url),
+        ..fallback(&secondary)
+    });
     let state = AppState::with_config(settings);
 
     for (index, path) in [
@@ -235,18 +263,22 @@ async fn every_physical_endpoint_counts_with_a_wrapper_url_prefix() {
             .await
             .unwrap();
         assert_eq!(response.status, StatusCode::OK, "{path}");
-        assert_eq!(wrapper.calls_to(&format!("/base/path{path}")), 1);
+        assert_eq!(primary.calls_to(&format!("/primary{path}")), 1);
+        assert_eq!(secondary.calls_to(&format!("/base/path{path}")), 1);
         assert_eq!(total_used(&state), index as u64 + 1, "{path}");
+        let snapshot = state.wrapper.quota_snapshot().unwrap();
+        assert_eq!(snapshot["endpoints"][&path[1..]]["used"], 1, "{path}");
     }
-    assert_eq!(wrapper.calls(), 6);
 }
 
 #[tokio::test]
-async fn endpoint_caps_reject_before_another_physical_send() {
+async fn endpoint_caps_reject_before_another_fallback_send() {
+    let primary = MockWrapper::start(StatusCode::BAD_GATEWAY).await;
+    let secondary = MockWrapper::start(StatusCode::OK).await;
     for endpoint in ["key", "license", "lyrics", "m3u8", "status"] {
-        let wrapper = MockWrapper::start(StatusCode::OK).await;
         let state_file = StateFile::new();
-        let mut settings = config(&wrapper, &state_file);
+        let mut settings = config(&primary, &state_file);
+        settings.wrapper_fallback = Some(fallback(&secondary));
         match endpoint {
             "key" => settings.quota.key = 1,
             "license" => settings.quota.license = 1,
@@ -262,14 +294,15 @@ async fn endpoint_caps_reject_before_another_physical_send() {
         let response = state.wrapper.send(state.wrapper.get(&path)).await.unwrap();
         assert_eq!(response.status, StatusCode::TOO_MANY_REQUESTS);
         assert!(response.local_quota);
-        assert_eq!(wrapper.calls(), 1, "{endpoint}");
+        assert_eq!(primary.calls_to(&format!("/{endpoint}")), 2, "{endpoint}");
+        assert_eq!(secondary.calls_to(&format!("/{endpoint}")), 1, "{endpoint}");
         assert_eq!(total_used(&state), 1, "rejections do not count: {endpoint}");
     }
 }
 
 #[tokio::test]
-async fn local_rejections_reach_every_relay_without_using_fallback() {
-    let primary = MockWrapper::start(StatusCode::OK).await;
+async fn local_fallback_rejections_reach_every_relay_without_retrying_primary() {
+    let primary = MockWrapper::start(StatusCode::BAD_GATEWAY).await;
     let secondary = MockWrapper::start(StatusCode::OK).await;
     let state_file = StateFile::new();
     let mut settings = config(&primary, &state_file);
@@ -287,20 +320,19 @@ async fn local_rejections_reach_every_relay_without_using_fallback() {
     for route in RELAY_ROUTES {
         assert_limited(relay_request(&client, &app, route).await).await;
     }
-    assert_eq!(primary.calls(), 1);
-    assert_eq!(
-        secondary.calls(),
-        0,
-        "local rejection must not trigger fallback"
-    );
+    assert_eq!(primary.calls(), 1 + RELAY_ROUTES.len());
+    assert_eq!(secondary.calls(), 1);
     assert_eq!(total_used(&state), 1);
 }
 
 #[tokio::test]
-async fn upstream_429_and_retry_after_reach_every_relay() {
-    let wrapper = MockWrapper::start(StatusCode::TOO_MANY_REQUESTS).await;
+async fn fallback_429_and_retry_after_reach_every_relay() {
+    let primary = MockWrapper::start(StatusCode::BAD_GATEWAY).await;
+    let secondary = MockWrapper::start(StatusCode::TOO_MANY_REQUESTS).await;
     let state_file = StateFile::new();
-    let state = Arc::new(AppState::with_config(config(&wrapper, &state_file)));
+    let mut settings = config(&primary, &state_file);
+    settings.wrapper_fallback = Some(fallback(&secondary));
+    let state = Arc::new(AppState::with_config(settings));
     let app = TestApp::start(state.clone()).await;
     let client = client();
 
@@ -308,58 +340,108 @@ async fn upstream_429_and_retry_after_reach_every_relay() {
         let response = relay_request(&client, &app, route).await;
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{route}");
         assert_eq!(response.headers()["retry-after"], "17", "{route}");
-        assert_eq!(wrapper.calls(), index + 1, "{route}");
+        assert_eq!(primary.calls(), index + 1, "{route}");
+        assert_eq!(secondary.calls(), index + 1, "{route}");
         assert_eq!(total_used(&state), index as u64 + 1, "{route}");
     }
 }
 
 #[tokio::test]
-async fn failed_primary_and_successful_fallback_share_the_total_budget() {
-    let primary = MockWrapper::start(StatusCode::INTERNAL_SERVER_ERROR).await;
+async fn fallback_daily_ladder_paces_playback_then_pauses_background_and_playback() {
+    let primary = MockWrapper::start(StatusCode::BAD_GATEWAY).await;
     let secondary = MockWrapper::start(StatusCode::OK).await;
     let state_file = StateFile::new();
     let mut settings = config(&primary, &state_file);
-    settings.quota.total = 2;
+    settings.quota.total = 10;
     settings.wrapper_fallback = Some(fallback(&secondary));
     let state = Arc::new(AppState::with_config(settings));
     let app = TestApp::start(state.clone()).await;
     let client = client();
 
-    let response = relay_request(&client, &app, "/parse/song/1569279827").await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(primary.calls_to("/m3u8"), 1);
-    assert_eq!(secondary.calls_to("/m3u8"), 1);
-    assert_eq!(total_used(&state), 2);
+    let playback = "/parse/song/1569279827";
+    let stages = [
+        "normal",
+        "normal",
+        "normal",
+        "normal",
+        "normal",
+        "half",
+        "half",
+        "quarter",
+        "restricted",
+        "stopped",
+    ];
+    let mut previous = tokio::time::Instant::now();
+    for (index, stage) in stages.into_iter().enumerate() {
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            relay_request(&client, &app, playback).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            state.wrapper.quota_snapshot().unwrap()["total"]["stage"],
+            stage
+        );
+        match index {
+            6 | 7 => assert!(previous.elapsed() >= Duration::from_secs_f64(2.0 / 24.0)),
+            8 | 9 => assert!(previous.elapsed() >= Duration::from_secs_f64(4.0 / 24.0)),
+            _ => {}
+        }
+        previous = started;
+        if stage == "restricted" {
+            assert_limited(relay_request(&client, &app, "/lyrics/1569279827").await).await;
+            assert_limited(relay_request(&client, &app, "/status").await).await;
+            assert_eq!(secondary.calls(), 9);
+            assert_eq!(total_used(&state), 9);
+        }
+    }
 
-    assert_limited(relay_request(&client, &app, "/parse/song/1569279828").await).await;
-    assert_eq!(primary.calls(), 1);
-    assert_eq!(secondary.calls(), 1);
-    assert_eq!(total_used(&state), 2);
+    assert_limited(relay_request(&client, &app, playback).await).await;
+    assert_eq!(primary.calls_to("/m3u8"), 11);
+    assert_eq!(secondary.calls_to("/m3u8"), 10);
+    assert_eq!(total_used(&state), 10);
 }
 
 #[tokio::test]
-async fn exhausting_the_budget_on_a_failed_primary_blocks_the_fallback_send() {
-    let primary = MockWrapper::start(StatusCode::INTERNAL_SERVER_ERROR).await;
+async fn primary_relays_succeed_at_the_fallback_daily_stop() {
+    let primary = MockWrapper::start(StatusCode::BAD_GATEWAY).await;
     let secondary = MockWrapper::start(StatusCode::OK).await;
     let state_file = StateFile::new();
     let mut settings = config(&primary, &state_file);
     settings.quota.total = 1;
     settings.wrapper_fallback = Some(fallback(&secondary));
     let state = Arc::new(AppState::with_config(settings));
-    let app = TestApp::start(state.clone()).await;
+    let reply = state
+        .wrapper
+        .send(state.wrapper.get("/lyrics"))
+        .await
+        .unwrap();
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(total_used(&state), 1);
 
-    assert_limited(relay_request(&client(), &app, "/parse/song/1569279827").await).await;
-    assert_eq!(primary.calls(), 1);
-    assert_eq!(secondary.calls(), 0);
+    primary.set_status(StatusCode::OK);
+    let app = TestApp::start(state.clone()).await;
+    let client = client();
+    for route in RELAY_ROUTES.into_iter().chain(["/status"]) {
+        assert_eq!(
+            relay_request(&client, &app, route).await.status(),
+            StatusCode::OK,
+            "{route}"
+        );
+    }
+    assert_eq!(primary.calls(), 2 + RELAY_ROUTES.len());
+    assert_eq!(secondary.calls(), 1);
     assert_eq!(total_used(&state), 1);
 }
 
 #[tokio::test]
-async fn consumed_budget_survives_app_state_reconstruction() {
-    let wrapper = MockWrapper::start(StatusCode::OK).await;
+async fn consumed_fallback_budget_survives_app_state_reconstruction() {
+    let primary = MockWrapper::start(StatusCode::BAD_GATEWAY).await;
+    let secondary = MockWrapper::start(StatusCode::OK).await;
     let state_file = StateFile::new();
-    let mut settings = config(&wrapper, &state_file);
+    let mut settings = config(&primary, &state_file);
     settings.quota.total = 1;
+    settings.wrapper_fallback = Some(fallback(&secondary));
     {
         let state = AppState::with_config(settings.clone());
         let response = state
@@ -375,16 +457,19 @@ async fn consumed_budget_survives_app_state_reconstruction() {
     assert_eq!(total_used(&state), 1);
     let app = TestApp::start(state.clone()).await;
     assert_limited(relay_request(&client(), &app, "/parse/song/2").await).await;
-    assert_eq!(wrapper.calls(), 1);
+    assert_eq!(primary.calls(), 2);
+    assert_eq!(secondary.calls(), 1);
     assert_eq!(total_used(&state), 1);
 }
 
 #[tokio::test]
-async fn status_cache_hits_do_not_consume_quota_and_stale_success_survives_exhaustion() {
-    let wrapper = MockWrapper::start(StatusCode::OK).await;
+async fn status_cache_hits_skip_sends_and_a_fresh_primary_refresh_survives_fallback_exhaustion() {
+    let primary = MockWrapper::start(StatusCode::OK).await;
+    let secondary = MockWrapper::with_region(StatusCode::OK, "gb").await;
     let state_file = StateFile::new();
-    let mut settings = config(&wrapper, &state_file);
-    settings.quota.status = 1;
+    let mut settings = config(&primary, &state_file);
+    settings.quota.total = 1;
+    settings.wrapper_fallback = Some(fallback(&secondary));
     let state = Arc::new(AppState::with_config(settings));
     let app = TestApp::start(state.clone()).await;
     let client = client();
@@ -397,14 +482,15 @@ async fn status_cache_hits_do_not_consume_quota_and_stale_success_survives_exhau
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body: Value = response.json().await.unwrap();
-        assert_eq!(body["regions"], json!(["us"]));
+        assert_eq!(body["regions"], json!(["us", "gb"]));
+        assert_eq!(body["quota"]["scope"], "fallback");
         assert_eq!(body["quota"]["total"]["used"], 1);
     }
-    assert_eq!(wrapper.calls_to("/status"), 1);
+    assert_eq!(primary.calls_to("/status"), 1);
+    assert_eq!(secondary.calls_to("/status"), 1);
     assert_eq!(total_used(&state), 1);
 
-    // Real time avoids advancing reqwest's network timeouts while awaiting IO.
-    tokio::time::sleep(Duration::from_secs(11)).await;
+    expire_status_cache().await;
     let response = client
         .get(format!("{}/status", app.url))
         .send()
@@ -413,40 +499,58 @@ async fn status_cache_hits_do_not_consume_quota_and_stale_success_survives_exhau
     assert_eq!(response.status(), StatusCode::OK);
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["regions"], json!(["us"]));
-    assert_eq!(wrapper.calls_to("/status"), 1);
+    assert_eq!(primary.calls_to("/status"), 2);
+    assert_eq!(secondary.calls_to("/status"), 1);
+    assert_eq!(total_used(&state), 1);
+
+    primary.set_status(StatusCode::BAD_GATEWAY);
+    expire_status_cache().await;
+    let response = relay_request(&client, &app, "/status").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["regions"], json!(["us"]));
+    assert_eq!(primary.calls_to("/status"), 3);
+    assert_eq!(secondary.calls_to("/status"), 1);
     assert_eq!(total_used(&state), 1);
 }
 
 #[tokio::test]
-async fn exhausted_status_without_a_cached_success_returns_429() {
+async fn no_fallback_leaves_daily_quota_and_lyrics_burst_inert() {
     let wrapper = MockWrapper::start(StatusCode::OK).await;
     let state_file = StateFile::new();
     let mut settings = config(&wrapper, &state_file);
+    settings.quota.total = 1;
     settings.quota.status = 1;
+    settings.quota.lyrics = 1;
+    settings.quota.lyrics_rate = 1;
     let state = Arc::new(AppState::with_config(settings));
-    // A direct send consumes the budget without populating the handler cache.
-    state
-        .wrapper
-        .send(state.wrapper.get("/status"))
-        .await
-        .unwrap();
     let app = TestApp::start(state.clone()).await;
-    let response = client()
-        .get(format!("{}/status", app.url))
-        .send()
+    let client = client();
+    for _ in 0..3 {
+        let response = relay_request(&client, &app, "/lyrics/1569279827").await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let response = relay_request(&client, &app, "/status").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response
+        .json::<Value>()
         .await
-        .unwrap();
-    assert_limited(response).await;
-    assert_eq!(wrapper.calls(), 1);
-    assert_eq!(total_used(&state), 1);
+        .unwrap()
+        .get("quota")
+        .is_none());
+    assert_eq!(wrapper.calls(), 4);
+    assert!(state.wrapper.quota_snapshot().is_none());
+    assert!(!state_file.path().exists());
 }
 
 #[tokio::test]
 async fn zero_daily_caps_and_zero_lyrics_rate_allow_repeated_physical_sends() {
-    let wrapper = MockWrapper::start(StatusCode::OK).await;
+    let primary = MockWrapper::start(StatusCode::BAD_GATEWAY).await;
+    let secondary = MockWrapper::start(StatusCode::OK).await;
     let state_file = StateFile::new();
-    let mut settings = config(&wrapper, &state_file);
+    let mut settings = config(&primary, &state_file);
     settings.quota.total = 0;
+    settings.wrapper_fallback = Some(fallback(&secondary));
     let state = AppState::with_config(settings);
     for _ in 0..8 {
         let response = state
@@ -456,19 +560,21 @@ async fn zero_daily_caps_and_zero_lyrics_rate_allow_repeated_physical_sends() {
             .unwrap();
         assert_eq!(response.status, StatusCode::OK);
     }
-    assert_eq!(wrapper.calls_to("/lyrics"), 8);
+    assert_eq!(secondary.calls_to("/lyrics"), 8);
     assert!(state.wrapper.quota_snapshot().is_none());
     assert!(!state_file.path().exists());
 }
 
 #[tokio::test]
 async fn disabled_quota_ignores_configured_daily_caps() {
-    let wrapper = MockWrapper::start(StatusCode::OK).await;
+    let primary = MockWrapper::start(StatusCode::BAD_GATEWAY).await;
+    let secondary = MockWrapper::start(StatusCode::OK).await;
     let state_file = StateFile::new();
-    let mut settings = config(&wrapper, &state_file);
+    let mut settings = config(&primary, &state_file);
     settings.quota.enabled = false;
     settings.quota.total = 1;
     settings.quota.key = 1;
+    settings.wrapper_fallback = Some(fallback(&secondary));
     let state = AppState::with_config(settings);
     for _ in 0..3 {
         let response = state
@@ -478,24 +584,49 @@ async fn disabled_quota_ignores_configured_daily_caps() {
             .unwrap();
         assert_eq!(response.status, StatusCode::OK);
     }
-    assert_eq!(wrapper.calls_to("/key"), 3);
+    assert_eq!(secondary.calls_to("/key"), 3);
     assert!(state.wrapper.quota_snapshot().is_none());
     assert!(!state_file.path().exists());
 }
 
 #[tokio::test]
-async fn lyrics_waiters_release_playback_concurrency_slots() {
-    let wrapper = MockWrapper::start(StatusCode::OK).await;
+async fn lyrics_burst_caps_only_fallback_and_leaves_playback_slots_available() {
+    let primary = MockWrapper::start(StatusCode::OK).await;
+    let secondary = MockWrapper::start(StatusCode::OK).await;
     let state_file = StateFile::new();
-    let mut settings = config(&wrapper, &state_file);
-    settings.wrapper_concurrency = 1;
+    let mut settings = config(&primary, &state_file);
+    settings.quota.total = 0;
     settings.quota.lyrics_rate = 1;
+    settings.wrapper_fallback = Some(WrapperFallbackConfig {
+        concurrency: 1,
+        ..fallback(&secondary)
+    });
     let state = Arc::new(AppState::with_config(settings));
-    state
+    for _ in 0..3 {
+        let reply = state
+            .wrapper
+            .send(state.wrapper.get("/lyrics"))
+            .await
+            .unwrap();
+        assert_eq!(reply.status, StatusCode::OK);
+    }
+    assert_eq!(total_used(&state), 0);
+    assert_eq!(
+        state.wrapper.quota_snapshot().unwrap()["lyrics_in_window"],
+        0
+    );
+
+    primary.set_status(StatusCode::BAD_GATEWAY);
+    let reply = state
         .wrapper
         .send(state.wrapper.get("/lyrics"))
         .await
         .unwrap();
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(
+        state.wrapper.quota_snapshot().unwrap()["lyrics_in_window"],
+        1
+    );
     let mut waiters = Vec::new();
     for _ in 0..8 {
         let state = state.clone();
@@ -505,7 +636,6 @@ async fn lyrics_waiters_release_playback_concurrency_slots() {
                 .send(state.wrapper.get("/lyrics"))
                 .await
                 .unwrap()
-                .status
         }));
     }
     tokio::time::sleep(Duration::from_millis(30)).await;
@@ -518,20 +648,41 @@ async fn lyrics_waiters_release_playback_concurrency_slots() {
     .unwrap();
     assert_eq!(playback.status, StatusCode::OK);
     for waiter in waiters {
-        assert_eq!(waiter.await.unwrap(), StatusCode::TOO_MANY_REQUESTS);
+        let reply = waiter.await.unwrap();
+        assert_eq!(reply.status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(reply.local_quota);
+        let retry_after = reply
+            .retry_after
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert!((1..=60).contains(&retry_after));
     }
-    assert_eq!(wrapper.calls_to("/lyrics"), 1);
-    assert_eq!(wrapper.calls_to("/key"), 1);
+    primary.set_status(StatusCode::OK);
+    for _ in 0..3 {
+        let reply = state
+            .wrapper
+            .send(state.wrapper.get("/lyrics"))
+            .await
+            .unwrap();
+        assert_eq!(reply.status, StatusCode::OK);
+    }
+    assert_eq!(primary.calls_to("/lyrics"), 15);
+    assert_eq!(secondary.calls_to("/lyrics"), 1);
+    assert_eq!(secondary.calls_to("/key"), 1);
     assert_eq!(total_used(&state), 2);
-    assert_eq!(state.wrapper.queue_snapshot().held, 0);
 }
 
 #[tokio::test]
 async fn concurrent_admissions_cannot_overshoot_the_daily_stop() {
-    let wrapper = MockWrapper::start(StatusCode::OK).await;
+    let primary = MockWrapper::start(StatusCode::BAD_GATEWAY).await;
+    let secondary = MockWrapper::start(StatusCode::OK).await;
     let state_file = StateFile::new();
-    let mut settings = config(&wrapper, &state_file);
+    let mut settings = config(&primary, &state_file);
     settings.quota.total = 1;
+    settings.wrapper_fallback = Some(fallback(&secondary));
     let state = Arc::new(AppState::with_config(settings));
     let results = futures::future::join_all((0..50).map(|_| async {
         state
@@ -556,38 +707,47 @@ async fn concurrent_admissions_cannot_overshoot_the_daily_stop() {
             .count(),
         49
     );
-    assert_eq!(wrapper.calls(), 1);
+    assert_eq!(primary.calls(), 50);
+    assert_eq!(secondary.calls(), 1);
     assert_eq!(total_used(&state), 1);
 }
 
 #[tokio::test]
-async fn persistence_failure_blocks_dispatch_and_fallback() {
+async fn persistence_failure_blocks_only_fallback_dispatch() {
     let primary = MockWrapper::start(StatusCode::OK).await;
     let secondary = MockWrapper::start(StatusCode::OK).await;
     let state_file = StateFile::new();
     let mut settings = config(&primary, &state_file);
-    // A directory cannot be atomically replaced with the JSON state file.
     settings.quota.state_file = state_file.directory.clone();
     settings.wrapper_fallback = Some(fallback(&secondary));
     let state = AppState::with_config(settings);
     let response = state.wrapper.send(state.wrapper.get("/key")).await.unwrap();
+    assert_eq!(response.status, StatusCode::OK);
+
+    primary.set_status(StatusCode::BAD_GATEWAY);
+    let response = state.wrapper.send(state.wrapper.get("/key")).await.unwrap();
     assert_eq!(response.status, StatusCode::TOO_MANY_REQUESTS);
     assert!(response.local_quota);
     assert!(response.retry_after.is_some());
-    assert_eq!(primary.calls(), 0);
+    assert_eq!(primary.calls(), 2);
     assert_eq!(secondary.calls(), 0);
+    assert_eq!(total_used(&state), 0);
 }
 
 #[tokio::test]
 async fn invalid_request_builders_do_not_consume_budget() {
-    let wrapper = MockWrapper::start(StatusCode::OK).await;
+    let primary = MockWrapper::start(StatusCode::OK).await;
+    let secondary = MockWrapper::start(StatusCode::OK).await;
     let state_file = StateFile::new();
-    let state = AppState::with_config(config(&wrapper, &state_file));
+    let mut settings = config(&primary, &state_file);
+    settings.wrapper_fallback = Some(fallback(&secondary));
+    let state = AppState::with_config(settings);
     let request = state
         .wrapper
         .get("/key")
         .header("x-invalid", format!("line{}break", char::from(10)));
     assert!(state.wrapper.send(request).await.is_err());
-    assert_eq!(wrapper.calls(), 0);
+    assert_eq!(primary.calls(), 0);
+    assert_eq!(secondary.calls(), 0);
     assert_eq!(total_used(&state), 0);
 }

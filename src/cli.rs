@@ -41,11 +41,11 @@ pub struct Cli {
     #[arg(long, default_value_t = 24)]
     pub wrapper_concurrency: usize,
 
-    /// Disable all quota-guard checks, persistence and the global lyrics send cap
+    /// Disable fallback quota checks, persistence and the fallback lyrics send cap
     #[arg(long)]
     pub quota_disable: bool,
 
-    /// Persistent UTC-day wrapper counters; mount outside ephemeral deployment storage
+    /// Persistent UTC-day fallback wrapper counters; mount outside ephemeral deployment storage
     #[arg(long, default_value = "wrapper-quota.json")]
     pub quota_state_file: std::path::PathBuf,
 
@@ -53,31 +53,31 @@ pub struct Cli {
     #[arg(long, default_value_t = 0.9)]
     pub quota_safety: f64,
 
-    /// Daily total wrapper request cap, across primary and fallback; 0 disables it
+    /// Daily total fallback wrapper request cap; 0 disables it
     #[arg(long, default_value_t = 15000)]
     pub quota_total: u64,
 
-    /// Daily /key wrapper request cap; 0 disables this endpoint budget
+    /// Daily fallback /key request cap; 0 disables this endpoint budget
     #[arg(long, default_value_t = 4500)]
     pub quota_key: u64,
 
-    /// Daily /license wrapper request cap; 0 disables this endpoint budget
+    /// Daily fallback /license request cap; 0 disables this endpoint budget
     #[arg(long, default_value_t = 900)]
     pub quota_license: u64,
 
-    /// Daily /lyrics wrapper request cap; 0 disables this endpoint budget
+    /// Daily fallback /lyrics request cap; 0 disables this endpoint budget
     #[arg(long, default_value_t = 2400)]
     pub quota_lyrics: u64,
 
-    /// Daily /m3u8 wrapper request cap; 0 disables this endpoint budget
+    /// Daily fallback /m3u8 request cap; 0 disables this endpoint budget
     #[arg(long, default_value_t = 12000)]
     pub quota_m3u8: u64,
 
-    /// Daily /status wrapper request cap; 0 disables this endpoint budget
+    /// Daily fallback /status request cap; 0 disables this endpoint budget
     #[arg(long, default_value_t = 9000)]
     pub quota_status: u64,
 
-    /// Global wrapper /lyrics sends per rolling minute; excess queues up to 2 s, then 429; 0 disables it
+    /// Fallback /lyrics sends per rolling minute across all clients; excess waits up to 2 s, then 429; 0 disables it
     #[arg(long, default_value_t = 10)]
     pub lyrics_rate: u32,
 

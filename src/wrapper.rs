@@ -62,7 +62,7 @@ pub struct Reply {
     pub body: Bytes,
     /// 上游的 `Retry-After`（限流时给出），转发给浏览器让它按此退避
     pub retry_after: Option<HeaderValue>,
-    /// 本地配额拒绝不得通过备用服务重试。
+    /// 兜底 wrapper 本地配额拒绝，本次请求到此结束。
     pub local_quota: bool,
 }
 
@@ -164,7 +164,7 @@ pub struct Wrapper {
     authorization: Option<HeaderValue>,
     concurrency: Option<Arc<Semaphore>>,
     rate: Option<RateLimit>,
-    quota: Arc<QuotaGuard>,
+    quota: Option<QuotaGuard>,
     stats: QueueStats,
     /// 见 [`ABANDONED_HOLD`]；测试中改短
     abandoned_hold: Duration,
@@ -177,15 +177,10 @@ pub struct Wrapper {
 impl Wrapper {
     /// `config.wrapper_auth` 应已经过 [`normalize_authorization`]
     pub fn new(config: &Config) -> Self {
-        let mut quota = config.quota.clone();
-        if quota.total == 0 && quota.key == 0 && quota.license == 0 && quota.lyrics == 0
-            && quota.m3u8 == 0 && quota.status == 0 && quota.lyrics_rate == 0 {
-            quota.enabled = false;
-        }
-        Self::new_inner(config, false, Arc::new(QuotaGuard::new(&quota)))
+        Self::new_inner(config, false)
     }
 
-    fn new_inner(config: &Config, fallback_client: bool, quota: Arc<QuotaGuard>) -> Self {
+    fn new_inner(config: &Config, fallback_client: bool) -> Self {
         let fallback = if fallback_client {
             None
         } else {
@@ -196,9 +191,15 @@ impl Wrapper {
                 next.wrapper_rate = fallback.rate;
                 next.wrapper_concurrency = fallback.concurrency;
                 next.wrapper_fallback = None;
-                Arc::new(Self::new_inner(&next, true, quota.clone()))
+                Arc::new(Self::new_inner(&next, true))
             })
         };
+        let quota = &config.quota;
+        let quota = (fallback_client
+            && quota.enabled
+            && (quota.total > 0 || quota.key > 0 || quota.license > 0 || quota.lyrics > 0
+                || quota.m3u8 > 0 || quota.status > 0 || quota.lyrics_rate > 0))
+            .then(|| QuotaGuard::new(quota));
         // 主客户端每个请求使用新连接、不保留空闲连接：wrapper-lite 常经 QEMU 用户态网络转发端口，
         // 空闲的转发连接可能被静默丢弃，复用时请求会一直挂到超时；本机建立连接的开销可以忽略。
         // 兜底是公网正常服务器，使用单独的小型连接池并由后台探活保持连接。
@@ -214,8 +215,8 @@ impl Wrapper {
         } else {
             client_builder.pool_max_idle_per_host(0)
         };
-        if quota.enabled() {
-            // 每次实际 HTTP 尝试都必须单独计费，不能隐藏自动重定向产生的请求。
+        if quota.is_some() {
+            // 兜底 wrapper 每次实际 HTTP 尝试都必须单独计费。
             client_builder = client_builder.redirect(reqwest::redirect::Policy::none());
         }
         let client = client_builder
@@ -242,21 +243,18 @@ impl Wrapper {
             fallback_keepalive: None,
             quota_rollover: None,
         };
-        if !fallback_client && config.wrapper_relay && wrapper.quota.enabled() {
+        if config.wrapper_relay {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                let quota = wrapper.quota.clone();
-                wrapper.quota_rollover = Some(runtime.spawn(async move {
-                    loop {
-                        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-                        tokio::time::sleep(Duration::from_secs(86_400 - now.as_secs() % 86_400)).await;
-                        quota.refresh_day();
-                    }
-                }));
-            }
-        }
-        if !fallback_client && config.wrapper_relay {
-            if let Some(fallback) = wrapper.fallback.as_ref().cloned() {
-                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                if let Some(quota) = wrapper.quota.clone() {
+                    wrapper.quota_rollover = Some(runtime.spawn(async move {
+                        loop {
+                            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                            tokio::time::sleep(Duration::from_secs(86_400 - now.as_secs() % 86_400)).await;
+                            quota.refresh_day();
+                        }
+                    }));
+                }
+                if let Some(fallback) = wrapper.fallback.as_ref().cloned() {
                     wrapper.fallback_keepalive = Some(runtime.spawn(async move {
                         let mut interval = tokio::time::interval(Duration::from_secs(45));
                         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -276,12 +274,7 @@ impl Wrapper {
     }
 
     pub fn quota_snapshot(&self) -> Option<serde_json::Value> {
-        self.quota.enabled().then(|| self.quota.snapshot())
-    }
-
-    /// 只检查每日额度，不计数、不等待；用于在状态缓存过期后继续使用上次成功结果。
-    pub fn quota_rejection(&self, path: &str) -> Option<QuotaRejection> {
-        if self.quota.enabled() { self.quota.rejection(path) } else { None }
+        self.fallback.as_ref()?.quota.as_ref().map(QuotaGuard::snapshot)
     }
 
     /// 当前排队情况；`delayed` 与 `longest_wait` 只统计上次调用以来的请求
@@ -366,8 +359,8 @@ impl Wrapper {
         let request = self.get("/status").timeout(timeout);
         let reply = if use_limits {
             self.send_once(request).await
-        } else if self.quota.enabled() {
-            self.send_guarded(request, false).await
+        } else if let Some(quota) = &self.quota {
+            self.send_guarded(quota, request, false).await
         } else {
             read_reply(request).await
         }
@@ -415,8 +408,8 @@ impl Wrapper {
     }
 
     async fn send_once(&self, request: RequestBuilder) -> Result<Reply, reqwest::Error> {
-        if self.quota.enabled() {
-            return self.send_guarded(request, true).await;
+        if let Some(quota) = &self.quota {
+            return self.send_guarded(quota, request, true).await;
         }
         let queued = Instant::now();
         let waiting = Gauge::enter(&self.stats.waiting_concurrency);
@@ -446,7 +439,7 @@ impl Wrapper {
     }
 
     /// 只有真正获准发送时才占用全局速率窗口；配额等待不占全局速率锁或并发名额。
-    async fn send_guarded(&self, request: RequestBuilder, use_limits: bool) -> Result<Reply, reqwest::Error> {
+    async fn send_guarded(&self, quota: &QuotaGuard, request: RequestBuilder, use_limits: bool) -> Result<Reply, reqwest::Error> {
         // 先构建：无效 URL、请求头或正文构建错误不能消耗额度。
         let request = request.build()?;
         let path = request.url().path();
@@ -460,7 +453,7 @@ impl Wrapper {
         let queued = Instant::now();
         let mut wait = QueueWait::default();
         loop {
-            if let Some(rejection) = self.quota.rejection(&path) {
+            if let Some(rejection) = quota.rejection(&path) {
                 if use_limits {
                     self.stats.record_wait(wait);
                 }
@@ -488,7 +481,7 @@ impl Wrapper {
             } else {
                 None
             };
-            match self.quota.try_acquire(&path, base_rate, queued).await {
+            match quota.try_acquire(&path, base_rate, queued).await {
                 Ok(None) => {
                     let sent_at = Instant::now();
                     if let Some(window) = sent.as_mut() {

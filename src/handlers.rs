@@ -332,9 +332,6 @@ pub struct StatusCache(tokio::sync::Mutex<StatusCacheEntries>);
 pub async fn status_handler(State(state): State<Arc<AppState>>) -> Response<Body> {
     // 持锁请求上游：缓存过期时同时到达的请求等同一次结果
     let mut cached = state.status_cache.0.lock().await;
-    if let Some(rejection) = state.wrapper.quota_rejection("/status") {
-        return status_quota_response(&state, &cached, rejection.into());
-    }
     if let Some((_, status, body, note)) = cached.recent.as_ref().filter(|(at, ..)| at.elapsed() < STATUS_TTL) {
         return status_response(&state, *status, body.clone(), None, format!("{note} · cached"));
     }
@@ -357,10 +354,6 @@ pub async fn status_handler(State(state): State<Arc<AppState>>) -> Response<Body
             body["regions"] = value.pointer("/data/regions").cloned().unwrap_or_else(|| json!([]));
         }
         Err(error) => {
-            // 其他请求可能在预检查后耗尽额度；也可能本次实际发送正好用完最后一份额度。
-            if let Some(rejection) = state.wrapper.quota_rejection("/status") {
-                return status_quota_response(&state, &cached, rejection.into());
-            }
             if error.local_quota {
                 return status_quota_response(&state, &cached, error);
             }

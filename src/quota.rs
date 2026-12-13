@@ -1,10 +1,9 @@
-//! Persistent UTC-day admission control for wrapper HTTP attempts.
+//! Persistent UTC-day admission control for fallback wrapper HTTP attempts.
 //!
-//! Share one guard (or its clones) across the wrapper client. Call `acquire`
-//! immediately before every actual HTTP attempt, including retries and fallbacks.
-//! Local validation failures and cache hits must not call it. Successful
-//! admission persists the charge before returning; cancellation after admission
-//! can therefore conservatively consume quota without sending a request.
+//! Share one guard (or its clones) across the fallback client. Acquire quota
+//! immediately before each fallback dispatch, following local validation and
+//! any cache lookup. Successful admission persists the charge before returning.
+//! Cancellation after admission can conservatively consume quota without a send.
 //!
 //! One process owns the state file. Rolling lyrics timestamps are process-local,
 //! shared across guard clones, and retained across UTC-day rollover.
@@ -263,7 +262,7 @@ impl QuotaGuard {
     }
 
     /// Checks daily restrictions only, without charging or applying send pacing.
-    /// Suitable for deciding whether a status request should use stale cache.
+    /// Suitable for rejecting a fallback request before waiting for send capacity.
     pub fn rejection(&self, path: &str) -> Option<QuotaRejection> {
         if !self.enabled() {
             return None;
@@ -299,6 +298,7 @@ impl QuotaGuard {
             .clone()
             .or_else(|| state.last_write_error.clone());
         json!({
+            "scope": "fallback",
             "enabled": config.enabled,
             "utc_day": state.daily.utc_day,
             "utc_date": state.daily.utc_date.clone(),
@@ -696,14 +696,14 @@ impl State {
             Stage::Stopped => Some(QuotaRejection::new(
                 seconds_until_midnight(wall),
                 format!(
-                    "Wrapper daily quota reached the 97% stop band for {}; retry after UTC midnight",
+                    "Fallback wrapper daily quota reached the 97% stop band for {}; retry after UTC midnight",
                     endpoint.name()
                 ),
             )),
             Stage::Restricted if endpoint.background() => Some(QuotaRejection::new(
                 seconds_until_midnight(wall),
                 format!(
-                    "Wrapper daily quota reached the 90% pause band for {}; retry after UTC midnight",
+                    "Fallback wrapper daily quota reached the 90% pause band for {}; retry after UTC midnight",
                     endpoint.name()
                 ),
             )),
@@ -743,7 +743,7 @@ impl State {
                 if now >= deadline {
                     return RateDecision::Rejected(QuotaRejection::new(
                         ceiling_seconds(slot.saturating_duration_since(now)),
-                        "Global wrapper lyrics limit reached; retry after the rolling window advances",
+                        "Fallback wrapper lyrics limit reached; retry after the rolling window advances",
                     ));
                 }
                 wake = Some(slot.min(deadline));
