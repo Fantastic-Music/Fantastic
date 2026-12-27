@@ -11,6 +11,7 @@
 | `-w, --wrapper-url <URL>` | `http://127.0.0.1:12340` | Primary wrapper-lite URL; also `FANTASTIC_WRAPPER_URL` |
 | `--wrapper-fallback-url <URL>` | unset | Fallback wrapper URL; also `FANTASTIC_WRAPPER_FALLBACK_URL`. Unset disables fallback |
 | `--wrapper-fallback-auth <VALUE>` | not sent | Independent fallback authorization, same rules as `--wrapper-auth`; also `FANTASTIC_WRAPPER_FALLBACK_AUTH` |
+| `--wrapper-fallback-proxy <URL>` | direct | Sends only the fallback wrapper's requests through this proxy: `http://`, `https://`, `socks5://` or `socks5h://` (DNS resolved by the proxy) URL, optionally with `user:pass@`. The primary wrapper and every other request stay direct; an invalid URL exits at startup. Also `FANTASTIC_WRAPPER_FALLBACK_PROXY` |
 | `--wrapper-fallback-rate <N>` | `1` | Max requests per second to the fallback wrapper; 0 = unlimited |
 | `--wrapper-fallback-concurrency <N>` | `1` | Max concurrent requests to the fallback wrapper; 0 = unlimited |
 | `--qq-api <URL>` | unset | Server-only QQ API base URL; also `FANTASTIC_QQ_API` |

@@ -23,7 +23,7 @@ async fn serve(app: Router) -> String {
 
 fn config(wrapper_url: String, relay: bool) -> Config {
     let fallback = fantastic::state::WrapperFallbackConfig {
-        url: wrapper_url.clone(), auth: Some("Bearer fallback-secret".into()), rate: 1, concurrency: 1,
+        url: wrapper_url.clone(), auth: Some("Bearer fallback-secret".into()), proxy: None, rate: 1, concurrency: 1,
     };
     Config {
         wrapper_url,

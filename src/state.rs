@@ -5,6 +5,9 @@ use std::time::Duration;
 pub struct WrapperFallbackConfig {
     pub url: String,
     pub auth: Option<String>,
+    /// 兜底客户端专用出站代理（经 [`crate::qq::parse_outbound_proxy`] 校验的 URL），None 为直连；
+    /// 只作用于兜底 wrapper 的 reqwest Client，主客户端、QQ 与其它客户端不受影响
+    pub proxy: Option<String>,
     pub rate: u32,
     pub concurrency: usize,
 }

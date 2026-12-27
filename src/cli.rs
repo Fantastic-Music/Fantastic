@@ -95,6 +95,10 @@ pub struct Cli {
     #[arg(long, env = "FANTASTIC_WRAPPER_FALLBACK_AUTH", hide_env_values = true)]
     pub wrapper_fallback_auth: Option<String>,
 
+    /// 兜底 wrapper 请求专用的出站代理（HTTP 或 SOCKS5），主 wrapper 客户端与其它请求保持直连
+    #[arg(long, env = "FANTASTIC_WRAPPER_FALLBACK_PROXY", hide_env_values = true)]
+    pub wrapper_fallback_proxy: Option<String>,
+
     /// 兜底 wrapper 每秒请求上限，0 表示不限
     #[arg(long, default_value_t = 1)]
     pub wrapper_fallback_rate: u32,
@@ -214,6 +218,12 @@ impl Cli {
             return Err("Invalid --quota-state-file: path must not be empty".into());
         }
         crate::qq::outbound_proxy(self.qq_proxy.as_deref())?;
+        // 兜底代理与 QQ 代理共用同一套解析 / 校验；即便未设置兜底地址也照常校验（与 QQ 代理一致），
+        // 非法配置启动即报错退出
+        let wrapper_fallback_proxy = crate::qq::parse_outbound_proxy(
+            self.wrapper_fallback_proxy.as_deref(),
+            "wrapper fallback",
+        )?;
         let wrapper_auth = match &self.wrapper_auth {
             Some(raw) => crate::wrapper::normalize_authorization(raw)?,
             None => None,
@@ -222,6 +232,7 @@ impl Cli {
             Some(url) => Some(crate::state::WrapperFallbackConfig {
                 url: url.trim_end_matches('/').to_owned(),
                 auth: self.wrapper_fallback_auth.as_deref().map(crate::wrapper::normalize_authorization).transpose()?.flatten(),
+                proxy: wrapper_fallback_proxy,
                 rate: self.wrapper_fallback_rate,
                 concurrency: self.wrapper_fallback_concurrency,
             }),
@@ -383,5 +394,99 @@ mod tests {
         assert!(cli.config().is_err());
         cli.wrapper_fallback_url = Some(" ".into());
         assert!(cli.config().unwrap().wrapper_fallback.is_none());
+    }
+
+    #[test]
+    fn wrapper_fallback_proxy_enters_config_and_invalid_values_fail() {
+        let matches = Cli::command()
+            .mut_arg("wrapper_fallback_proxy", |arg| arg.env(None::<&str>))
+            .try_get_matches_from([
+                "fantastic",
+                "--wrapper-fallback-url",
+                "https://public.test/base",
+                "--wrapper-fallback-proxy",
+                "socks5h://127.0.0.1:1082",
+            ])
+            .unwrap();
+        let mut cli = Cli::from_arg_matches(&matches).unwrap();
+        // 配置里存的是规范化后的 URL：非特殊 scheme（socks5h）保持原样，http 补出根路径
+        assert_eq!(
+            cli.config().unwrap().wrapper_fallback.unwrap().proxy.as_deref(),
+            Some("socks5h://127.0.0.1:1082")
+        );
+        cli.wrapper_fallback_proxy = Some("http://127.0.0.1:1082".into());
+        assert_eq!(
+            cli.config().unwrap().wrapper_fallback.unwrap().proxy.as_deref(),
+            Some("http://127.0.0.1:1082/")
+        );
+        // 留空视为未设置
+        cli.wrapper_fallback_proxy = Some("  ".into());
+        assert!(cli.config().unwrap().wrapper_fallback.unwrap().proxy.is_none());
+        // 非法 URL 启动即报错：错误信息区分参数来源，且不含代理地址本身
+        for invalid in ["http://[", "unsupported://127.0.0.1:1082"] {
+            cli.wrapper_fallback_proxy = Some(invalid.into());
+            let error = cli.config().err().unwrap();
+            assert!(error.contains("wrapper fallback proxy"), "{invalid}: {error}");
+            assert!(!error.contains("127.0.0.1"), "{invalid} 的错误信息不应包含代理地址: {error}");
+        }
+    }
+
+    #[test]
+    fn wrapper_fallback_proxy_environment_is_parsed_and_cli_takes_precedence() {
+        use clap::Parser;
+        const PROXY: &str = "socks5h://127.0.0.1:1082";
+        const CHILD: &str = "FANTASTIC_WRAPPER_FALLBACK_PROXY_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let cli = Cli::try_parse_from([
+                "fantastic",
+                "--wrapper-fallback-url",
+                "https://public.test/base",
+            ])
+            .unwrap();
+            assert_eq!(cli.wrapper_fallback_proxy.as_deref(), Some(PROXY));
+            assert_eq!(
+                cli.config().unwrap().wrapper_fallback.unwrap().proxy.as_deref(),
+                Some(PROXY)
+            );
+            let cli = Cli::try_parse_from([
+                "fantastic",
+                "--wrapper-fallback-url",
+                "https://public.test/base",
+                "--wrapper-fallback-proxy",
+                "http://127.0.0.1:1083",
+            ])
+            .unwrap();
+            assert_eq!(
+                cli.config().unwrap().wrapper_fallback.unwrap().proxy.as_deref(),
+                Some("http://127.0.0.1:1083/")
+            );
+            // hide_env_values：帮助文本只显示变量名，不显示当前值
+            let help = Cli::command().render_long_help().to_string();
+            assert!(help.contains("FANTASTIC_WRAPPER_FALLBACK_PROXY"));
+            assert!(!help.contains(PROXY));
+            return;
+        }
+        // 用子进程改环境，其他测试永远看不到被改过的环境变量
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli::tests::wrapper_fallback_proxy_environment_is_parsed_and_cli_takes_precedence",
+            ])
+            .env(CHILD, "1")
+            .env("FANTASTIC_WRAPPER_FALLBACK_PROXY", PROXY)
+            .env_remove("FANTASTIC_WRAPPER_URL")
+            .env_remove("FANTASTIC_WRAPPER_AUTH")
+            .env_remove("FANTASTIC_WRAPPER_FALLBACK_URL")
+            .env_remove("FANTASTIC_WRAPPER_FALLBACK_AUTH")
+            .env_remove("FANTASTIC_QQ_API")
+            .env_remove("FANTASTIC_QQ_PROXY")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

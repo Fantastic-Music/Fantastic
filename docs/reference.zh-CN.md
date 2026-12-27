@@ -11,6 +11,7 @@
 | `-w, --wrapper-url <URL>` | `http://127.0.0.1:12340` | 优先 wrapper-lite 地址；也可用 `FANTASTIC_WRAPPER_URL` |
 | `--wrapper-fallback-url <URL>` | 未设置 | 兜底 wrapper 地址；也可用 `FANTASTIC_WRAPPER_FALLBACK_URL`，未设置则关闭兜底 |
 | `--wrapper-fallback-auth <VALUE>` | 不发送 | 兜底的独立鉴权，规则同 `--wrapper-auth`；也可用 `FANTASTIC_WRAPPER_FALLBACK_AUTH` |
+| `--wrapper-fallback-proxy <URL>` | 直连 | 只有兜底 wrapper 的请求经此代理：`http://`、`https://`、`socks5://` 或 `socks5h://`（由代理解析域名）的地址，可带 `user:pass@`。主 wrapper 与其它所有请求保持直连；地址非法时启动即报错退出。也可用 `FANTASTIC_WRAPPER_FALLBACK_PROXY` |
 | `--wrapper-fallback-rate <N>` | `1` | 每秒发往兜底 wrapper 的请求上限；0 不限 |
 | `--wrapper-fallback-concurrency <N>` | `1` | 兜底 wrapper 的同时请求上限；0 不限 |
 | `--qq-api <URL>` | 未设置 | 只在服务端使用的 QQ API 地址；也可用 `FANTASTIC_QQ_API` |

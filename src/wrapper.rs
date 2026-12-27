@@ -181,6 +181,14 @@ impl Wrapper {
     }
 
     fn new_inner(config: &Config, fallback_client: bool) -> Self {
+        // 兜底客户端的专用代理（--wrapper-fallback-proxy）：经 wrapper_fallback 配置传给内层调用，
+        // 只加在兜底 wrapper 的 Client 上；主客户端、QQ 与其它客户端保持直连。
+        // 内层调用不再继续兜底（见下方 fallback 分支），故 wrapper_fallback 不会递归展开。
+        let fallback_proxy = if fallback_client {
+            config.wrapper_fallback.as_ref().and_then(|fallback| fallback.proxy.clone())
+        } else {
+            None
+        };
         let fallback = if fallback_client {
             None
         } else {
@@ -190,7 +198,7 @@ impl Wrapper {
                 next.wrapper_auth = fallback.auth.clone();
                 next.wrapper_rate = fallback.rate;
                 next.wrapper_concurrency = fallback.concurrency;
-                next.wrapper_fallback = None;
+                // 保留 wrapper_fallback（含专用代理）供内层读取；内层 fallback_client 分支不再兜底
                 Arc::new(Self::new_inner(&next, true))
             })
         };
@@ -218,6 +226,12 @@ impl Wrapper {
         if quota.is_some() {
             // 兜底 wrapper 每次实际 HTTP 尝试都必须单独计费。
             client_builder = client_builder.redirect(reqwest::redirect::Policy::none());
+        }
+        if let Some(proxy) = fallback_proxy.as_deref() {
+            // 代理 URL 在启动时已经过校验（Cli::config -> qq::parse_outbound_proxy），这里不会失败
+            client_builder = client_builder.proxy(
+                reqwest::Proxy::all(proxy).expect("wrapper fallback proxy is validated at startup"),
+            );
         }
         let client = client_builder
             .http1_only()
@@ -913,7 +927,7 @@ mod tests {
         }
         let mut config = config(format!("{}/primary", serve(primary).await), 0, 0, Some("Bearer private-token"));
         config.wrapper_fallback = Some(WrapperFallbackConfig {
-            url: format!("{}/backup", serve(backup).await), auth: None, rate: 0, concurrency: 1,
+            url: format!("{}/backup", serve(backup).await), auth: None, proxy: None, rate: 0, concurrency: 1,
         });
         let wrapper = Wrapper::new(&config);
         let read = |reply: Reply| reply.json::<serde_json::Value>().unwrap()["data"]["from"].as_str().unwrap().to_owned();
@@ -1026,6 +1040,7 @@ mod tests {
         config.wrapper_fallback = Some(WrapperFallbackConfig {
             url: format!("{}/backup", serve(fallback).await),
             auth: None,
+            proxy: None,
             rate: 0,
             concurrency: 1,
         });
@@ -1099,6 +1114,7 @@ mod tests {
         fallback_config.wrapper_fallback = Some(WrapperFallbackConfig {
             url: fallback_url,
             auth: None,
+            proxy: None,
             rate: 0,
             concurrency: 1,
         });
@@ -1107,6 +1123,43 @@ mod tests {
             fallback_wrapper.send(fallback_wrapper.get("/status")).await.unwrap();
         }
         assert_eq!(fallback_connections.lock().unwrap().len(), 1, "兜底客户端应复用同一条连接");
+    }
+
+    /// `--wrapper-fallback-proxy` 只作用于兜底客户端：兜底 Client 带代理，主客户端保持直连；
+    /// 未设置代理时主客户端与现在（不设置）逐字节一致。与 tests/qq_adapter 相同，
+    /// reqwest 0.12 的 Debug 输出是这里唯一稳定的代理接线观察点，不连真实代理。
+    #[test]
+    fn test_fallback_proxy_wires_only_the_fallback_client() {
+        use crate::state::WrapperFallbackConfig;
+        const PRIMARY: &str = "http://127.0.0.1:12340";
+        const FALLBACK_URL: &str = "http://127.0.0.1:12399";
+        let build = |proxy: Option<&str>| {
+            let mut config = config(PRIMARY.into(), 0, 0, None);
+            config.wrapper_fallback = Some(WrapperFallbackConfig {
+                url: FALLBACK_URL.into(),
+                auth: None,
+                proxy: proxy.map(str::to_owned),
+                rate: 1,
+                concurrency: 1,
+            });
+            Wrapper::new(&config)
+        };
+        let plain = build(None);
+        let plain_primary = format!("{:?}", plain.client);
+        let plain_fallback = format!("{:?}", plain.fallback.as_ref().unwrap().client);
+        // 未设置代理：兜底客户端不带本参数的代理地址（reqwest 默认还会按环境变量接系统
+        // 代理，与 QQ 客户端一致，所以只断言专用代理地址不出现，而不是 proxies 字段）
+        assert!(!plain_fallback.contains("127.0.0.1:1082"), "未设置代理时兜底客户端不应带代理");
+        for proxy in ["socks5h://127.0.0.1:1082", "http://127.0.0.1:1082"] {
+            let wrapper = build(Some(proxy));
+            let fallback = wrapper.fallback.as_ref().unwrap();
+            // 兜底客户端带代理
+            assert!(format!("{:?}", fallback.client).contains("127.0.0.1:1082"), "{proxy} 应出现在兜底客户端");
+            // 主客户端不带代理，且与未设置代理时逐字节一致（保持直连不变）
+            let primary = format!("{:?}", wrapper.client);
+            assert!(!primary.contains("127.0.0.1:1082"), "{proxy} 不得影响主客户端");
+            assert_eq!(primary, plain_primary, "主客户端必须保持直连不变");
+        }
     }
 
     #[tokio::test]

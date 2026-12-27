@@ -194,11 +194,18 @@ fn artwork_template_upgrade(raw: Option<&Value>, mid: &str) -> String {
     })
 }
 
-pub(crate) fn outbound_proxy(proxy: Option<&str>) -> Result<Option<reqwest::Proxy>, String> {
+/// 解析并校验出站代理 URL（http/https/socks5/socks5h，可带 `user:pass@`），返回可交给
+/// `reqwest::Proxy::all` 的地址字符串。`label` 出现在错误信息里（如 "QQ"、"wrapper fallback"），
+/// 错误信息不含代理地址本身，避免把代理凭据写进启动错误与日志。
+/// 兜底 wrapper 的 `--wrapper-fallback-proxy` 与 QQ 的 `--qq-proxy` 共用这里的解析与校验。
+pub(crate) fn parse_outbound_proxy(
+    proxy: Option<&str>,
+    label: &str,
+) -> Result<Option<String>, String> {
     let Some(proxy) = proxy.map(str::trim).filter(|url| !url.is_empty()) else {
         return Ok(None);
     };
-    let url = reqwest::Url::parse(proxy).map_err(|e| format!("Invalid QQ proxy: {e}"))?;
+    let url = reqwest::Url::parse(proxy).map_err(|e| format!("Invalid {label} proxy: {e}"))?;
     // reqwest accepts unknown schemes here and silently ignores them when routing.
     if !url.has_host()
         || !matches!(
@@ -206,11 +213,17 @@ pub(crate) fn outbound_proxy(proxy: Option<&str>) -> Result<Option<reqwest::Prox
             "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
         )
     {
-        return Err("Invalid QQ proxy: unsupported scheme or missing host".into());
+        return Err(format!("Invalid {label} proxy: unsupported scheme or missing host"));
     }
-    reqwest::Proxy::all(url)
-        .map(Some)
-        .map_err(|e| format!("Invalid QQ proxy: {}", e.without_url()))
+    reqwest::Proxy::all(url.clone())
+        .map_err(|e| format!("Invalid {label} proxy: {}", e.without_url()))?;
+    Ok(Some(url.to_string()))
+}
+
+pub(crate) fn outbound_proxy(proxy: Option<&str>) -> Result<Option<reqwest::Proxy>, String> {
+    Ok(parse_outbound_proxy(proxy, "QQ")?.map(|url| {
+        reqwest::Proxy::all(url).expect("outbound proxy is validated by parse_outbound_proxy")
+    }))
 }
 
 struct Cache<T> {

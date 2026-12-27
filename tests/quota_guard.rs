@@ -171,6 +171,7 @@ fn fallback(wrapper: &MockWrapper) -> WrapperFallbackConfig {
     WrapperFallbackConfig {
         url: wrapper.url.clone(),
         auth: None,
+        proxy: None,
         rate: 0,
         concurrency: 0,
     }
